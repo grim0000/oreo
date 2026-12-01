@@ -190,7 +190,7 @@ void startTlsServer() {
   if (!tlsid::get(&c.cacert_pem, &c.cacert_len, &c.prvtkey_pem, &c.prvtkey_len)) return;
   c.httpd.ctrl_port = 32770;  // 32768 / 32769: the other two servers
   c.httpd.max_open_sockets = 5;  // kept open (keep-alive): the page's fetches + video + mic (lwIP has 16 for all)
-  c.httpd.max_uri_handlers = 48;
+  c.httpd.max_uri_handlers = 64;  // (main.cpp registers ~46 on both + /vws + the page)
   c.httpd.lru_purge_enable = true;
   c.httpd.stack_size = 10240;
   // A new connection's TLS handshake is ~1 s of number crunching: on core 0, so it never holds up

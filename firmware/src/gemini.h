@@ -156,11 +156,52 @@ float voiceFx = 0.5f;  // the robot effect on the voice: 0 = natural, 1 = full (
 int idleS = 40;       // no talking this long: the conversation ends (saves the free quota)
 bool loaded = false;
 
+// ---- The PC brain (local_ai/brain.py on a PC): the same conversation, offline. It announces itself
+// on the network ("OREO_BRAIN <port>" on UDP 8766 every 2 s); the robot connects to it with a plain WebSocket
+// that speaks Gemini Live's JSON - so everything else (the mic, the voice, the tools, the faces) is the same.
+// brainMode: 0 = Gemini only, 1 = the PC only, 2 = auto (the PC when it's there, else Gemini) - setting "brain"
+int brainMode = 2;
+char brainIp[16] = "";
+int brainPort = 8765;
+volatile unsigned long brainSeenMs = 0;
+volatile bool usingPc = false;  // this conversation is with the PC
+bool pcAround() { return brainIp[0] && brainSeenMs && millis() - brainSeenMs < 7000; }
+void brainListen() {  // loop(): reads the announcements (never waits)
+  static int us = -1;
+  if (us < 0) {
+    us = socket(AF_INET, SOCK_DGRAM, 0);
+    if (us < 0) return;
+    sockaddr_in a = {};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(8766);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(us, (sockaddr*)&a, sizeof(a)) != 0) { close(us); us = -2; return; }
+    fcntl(us, F_SETFL, fcntl(us, F_GETFL, 0) | O_NONBLOCK);
+  }
+  if (us < 0) return;
+  char b[48];
+  sockaddr_in from = {};
+  socklen_t fl = sizeof(from);
+  for (int i = 0; i < 4; i++) {
+    const int n = recvfrom(us, b, sizeof(b) - 1, 0, (sockaddr*)&from, &fl);
+    if (n <= 0) break;
+    b[n] = 0;
+    if (strncmp(b, "OREO_BRAIN ", 11) != 0) continue;
+    const int port = atoi(b + 11);
+    char ip[16];
+    inet_ntoa_r(from.sin_addr, ip, sizeof(ip));
+    if (strcmp(ip, brainIp) != 0 || !brainSeenMs) xlogSys("CHAT the PC brain is here: %s:%d", ip, port);
+    strlcpy(brainIp, ip, sizeof(brainIp));
+    if (port > 0) brainPort = port;
+    brainSeenMs = millis();
+  }
+}
 
 void load() {
   if (loaded) return;
   loaded = true;
   prefs.getString("gemKey", key, sizeof(key));
+  brainMode = prefs.getInt("brainMode", 2);
   prefs.getString("gemVoice", voice, sizeof(voice));
   if (!voice[0]) strlcpy(voice, "Puck", sizeof(voice));
   customLoad();  // (before the saved one is looked up: it may be one of yours)
@@ -1558,6 +1599,8 @@ void netDrop(const char* why) {
   if (tls) {
     esp_tls_conn_destroy(tls);
     tls = nullptr;
+  } else if (sock >= 0) {
+    close(sock);  // (the PC brain: a plain socket)
   }
   sock = -1;
   if (netUp) {
@@ -1573,7 +1616,15 @@ bool tlsWrite(const uint8_t* p, int n) {
   // internal RAM nearly gone (a photo, a burst of audio in): wait a moment rather than fail -
   // the network stack can't get a buffer and the send would fail
   while (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 6000 && millis() - t0 < 1500) delay(10);
-  if (!tls) return false;
+  if (!tls) {  // the PC brain: a plain socket
+    while (n > 0 && sock >= 0) {
+      const int w = send(sock, p, n, 0);
+      if (w > 0) { p += w; n -= w; continue; }
+      if ((errno != EAGAIN && errno != EWOULDBLOCK) || millis() - t0 > 4000) { lastWriteErr = -errno; return false; }
+      delay(2);
+    }
+    return n == 0;
+  }
   while (n > 0) {
     const int w = esp_tls_conn_write(tls, p, n);
     if (w > 0) { p += w; n -= w; continue; }
@@ -1593,7 +1644,17 @@ volatile unsigned long flogT0 = 0;
 volatile int lastReadErr = 0;
 bool tlsRead(uint8_t* p, int n) {
   const unsigned long t0 = millis();
-  if (!tls) return false;
+  if (!tls) {  // the PC brain
+    while (n > 0 && sock >= 0) {
+      const int r = recv(sock, p, n, 0);
+      if (r > 0) { p += r; n -= r; continue; }
+      lastReadErr = r;
+      if (r == 0) return false;
+      if ((errno != EAGAIN && errno != EWOULDBLOCK) || millis() - t0 > 5000) return false;
+      delay(1);
+    }
+    return n == 0;
+  }
   while (n > 0) {
     const int r = esp_tls_conn_read(tls, p, n);
     if (r > 0) { p += r; n -= r; continue; }
@@ -1610,7 +1671,7 @@ bool tlsRead(uint8_t* p, int n) {
 uint8_t* txb = nullptr;
 const int TXB = 160 * 1024;  // (a photo: up to ~110 KB of base64)
 bool wsSend(uint8_t op, const char* data, int len) {
-  if (!tls || len > TXB - 14) return false;
+  if ((!tls && sock < 0) || len > TXB - 14) return false;
   int h = 0;
   txb[h++] = 0x80 | op;
   if (len < 126) txb[h++] = 0x80 | len;
@@ -1628,10 +1689,53 @@ bool wsSend(uint8_t op, const char* data, int len) {
 }
 
 // TLS + the WebSocket upgrade
+bool pcConnect() {  // the PC brain: a plain TCP socket and the same WebSocket upgrade
+  sockaddr_in a = {};
+  a.sin_family = AF_INET;
+  a.sin_port = htons(brainPort);
+  a.sin_addr.s_addr = inet_addr(brainIp);
+  sock = socket(AF_INET, SOCK_STREAM, 0);
+  if (sock < 0) { strlcpy(lastErr, "no socket for the PC brain", sizeof(lastErr)); return false; }
+  timeval tv = {5, 0};
+  setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  if (connect(sock, (sockaddr*)&a, sizeof(a)) != 0) {
+    snprintf(lastErr, sizeof(lastErr), "couldn't reach the PC brain at %s:%d", brainIp, brainPort);
+    close(sock);
+    sock = -1;
+    return false;
+  }
+  return true;
+}
 
 bool netConnect() {
   connects++;
   connectMs = millis();
+  if (usingPc) {
+    if (!pcConnect()) { netDrop("connect"); return false; }
+    int one = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    char* req = (char*)txb;
+    const int n = snprintf(req, TXB, "GET /ws HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", brainIp, brainPort);
+    if (!tlsWrite((const uint8_t*)req, n)) { netDrop("upgrade send"); return false; }
+    char hdr[512];
+    int hl = 0;
+    while (hl < (int)sizeof(hdr) - 1) {
+      if (!tlsRead((uint8_t*)hdr + hl, 1)) break;
+      hl++;
+      if (hl >= 4 && !memcmp(hdr + hl - 4, "\r\n\r\n", 4)) break;
+    }
+    hdr[hl] = 0;
+    if (strncmp(hdr, "HTTP/1.1 101", 12) != 0) {
+      snprintf(lastErr, sizeof(lastErr), "the PC brain said: %.60s", hl ? hdr : "nothing");
+      errors++;
+      netDrop("upgrade refused");
+      return false;
+    }
+    netUp = true;
+    return true;
+  }
   tls = esp_tls_init();
   if (!tls) return false;
   esp_tls_cfg_t cfg = {};
@@ -2282,8 +2386,12 @@ void dlTask(void*) {
 bool start(char* why, int n) {
   load();
   if (running) return true;
-  if (!key[0]) { strlcpy(why, "no Gemini key yet", n); return false; }
-  if (WiFi.status() != WL_CONNECTED) { strlcpy(why, "the robot isn't on the internet (join a WiFi)", n); return false; }
+  usingPc = brainMode == 1 || (brainMode == 2 && pcAround());
+  if (brainMode == 1 && !pcAround()) { strlcpy(why, "the PC brain isn't here (run local_ai/brain.py on the PC, same network)", n); return false; }
+  if (!usingPc) {
+    if (!key[0]) { strlcpy(why, "no Gemini key yet", n); return false; }
+    if (WiFi.status() != WL_CONNECTED) { strlcpy(why, "the robot isn't on the internet (join a WiFi)", n); return false; }
+  }
   starting = true;  // the wake word keeps off the mic now (else it takes it back 1.5 s after letting go)
   struct StartingOff { ~StartingOff() { starting = false; } } startingOff;  // (cleared on every way out)
   // a web request still running (the last chat's memory summary): it finishes first (<= 5 s)
@@ -2844,6 +2952,25 @@ void update() {
 }
 
 }  // namespace gem
+
+// GET /brain               which brain the chat uses, and whether the PC brain is around
+// GET /brain?mode=0|1|2    0 Gemini, 1 the PC (offline), 2 auto: the PC when it's there, else Gemini (saved)
+esp_err_t brain_handler(httpd_req_t* req) {
+  gem::load();
+  char q[32] = "", v[8];
+  httpd_req_get_url_query_str(req, q, sizeof(q));
+  if (httpd_query_key_value(q, "mode", v, sizeof(v)) == ESP_OK) {
+    gem::brainMode = constrain(atoi(v), 0, 2);
+    prefPut("brainMode", gem::brainMode, false);
+  }
+  char o[200];
+  snprintf(o, sizeof(o), "{\"mode\":%d,\"pc\":\"%s:%d\",\"pcHere\":%d,\"seenAgoS\":%lu,\"using\":\"%s\"}", gem::brainMode,
+           gem::brainIp, gem::brainPort, gem::pcAround() ? 1 : 0,
+           gem::brainSeenMs ? (millis() - gem::brainSeenMs) / 1000 : 9999UL, gem::usingPc ? "pc" : "gemini");
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  return httpd_resp_sendstr(req, o);
+}
 
 
 esp_err_t gemini_handler(httpd_req_t* req) {

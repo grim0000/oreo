@@ -7253,6 +7253,8 @@ void startServer() {
     regBoth(&sprites_uri);
     httpd_uri_t faces_uri = { .uri = "/faces", .method = HTTP_GET, .handler = fid::faces_handler, .user_ctx = NULL };
     regBoth(&faces_uri);
+    httpd_uri_t brain_uri = { .uri = "/brain", .method = HTTP_GET, .handler = brain_handler, .user_ctx = NULL };
+    regBoth(&brain_uri);
     httpd_uri_t gemini_uri = { .uri = "/gemini", .method = HTTP_GET, .handler = gemini_handler, .user_ctx = NULL };
     regBoth(&gemini_uri);
     httpd_uri_t gemini_post_uri = { .uri = "/gemini", .method = HTTP_POST, .handler = gemini_handler, .user_ctx = NULL };
@@ -8790,6 +8792,7 @@ void loop() {
   govMark(GS_MODES);
 
   updateWifiSetup();  // a network picked on the Settings page
+  gem::brainListen();  // the PC brain's "I'm here" (UDP)
   if (bootWifiPending) bootWifiFinish();  // the boot scan: hotspot + join when it's done
   else wifiKeepUp();  // the home network: never searching while the hotspot is in use
   phonePingUpdate();  // the hotspot phone's link, for the governor's log

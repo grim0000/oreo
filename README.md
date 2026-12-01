@@ -16,6 +16,10 @@ and can hold real voice conversations.
 
 Created by **Sunil J**.
 
+> **This is the `local-ai` branch:** Oreo can also talk through an **offline brain on your own computer** (no Gemini, no
+> internet, no API key) - for countries where Gemini isn't available. Step-by-step setup and the computer specs
+> it needs: **[local_ai/README.md](local_ai/README.md)**.
+
 ## Start here
 
 **[HANDBOOK.md](HANDBOOK.md)** (or open **HANDBOOK.html** in a browser) – parts, printing, step-by-step assembly drawings, wiring, flashing,
@@ -23,6 +27,7 @@ servo mapping and calibration, and a guide to the code.
 
 ```
 firmware/   PlatformIO project (ESP32-S3, Arduino on ESP-IDF)
+local_ai/   the offline brain for voice chat (runs on a PC on your WiFi)
 gait/       the walk on its own (one header + examples) for improving the gait, PCA9685 or direct servos
 hardware/   printable parts: one 3MF with every part, STLs, and the Fusion design (.f3d)
 HANDBOOK.md / .html   the build handbook

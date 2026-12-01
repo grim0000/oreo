@@ -1872,7 +1872,16 @@ var PROTO = location.protocol === 'https:' ? 'https:' : 'http:';
   </div>
   <details class="tune-panel" id="chatPanel" open ontoggle="if (this.open && window.chatPoll) { chatPoll(); chatPersonas(); }">
     <summary>Talk with Oreo <span id="chatSum"></span></summary>
-    <div class="prm-help">Oreo talks back through Google's Gemini Live, straight from the robot (no phone or PC needed, just internet). Tap Talk and speak normally; it hears when you stop. Talk over it to interrupt. It stops by itself after a quiet while (that saves the free quota). The camera / RC video is off while it talks.</div>
+    <div class="prm-help">Oreo talks back through Google's Gemini Live, straight from the robot (no phone or PC needed, just internet). Tap Talk and speak normally; it hears when you stop. Talk over it to interrupt. It stops by itself after a quiet while (that saves the free quota). The camera / RC video is off while it talks. No Gemini where you live? Run the offline PC brain (local_ai folder in the repo) and pick it below.</div>
+    <div class="face-try">
+      <label class="play-lbl">Talk engine
+        <select id="brainMode" onchange="brainSet(this.value)">
+          <option value="2">Auto: the PC brain when it's here, else Gemini</option>
+          <option value="1">PC brain only (offline)</option>
+          <option value="0">Gemini only (internet)</option>
+        </select></label>
+      <span class="face-info" id="brainInfo">-</span>
+    </div>
     <div class="face-try">
       <button class="go" id="chatBtn" onclick="chatToggle()"><svg class="i" aria-hidden="true"><use href="#i-mic"/></svg> Talk</button>
       <span class="face-info" id="chatState">-</span>
@@ -3847,7 +3856,7 @@ function chatShow(j) {
   const btn = document.getElementById('chatBtn');
   btn.innerHTML = on ? '<svg class="i" aria-hidden="true"><use href="#i-stop"/></svg> Stop' : '<svg class="i" aria-hidden="true"><use href="#i-mic"/></svg> Talk';
   let st = CHAT_STATE[j.state] || j.state;
-  if (!j.hasKey) st = 'Add your Gemini key below first';
+  if (!j.hasKey && brainLast && brainLast.mode === 0) st = 'Add your Gemini key below first';
   else if (!on && j.err) st = `Stopped: ${j.err}`;
   else if (!on && j.stopped) st = `Stopped (${j.stopped === 'quiet' ? 'quiet for a while' : j.stopped})`;
   if (j.latMs >= 0) st += ` &middot; last reply in ${(j.latMs / 1000).toFixed(2)} s`;
@@ -3975,9 +3984,26 @@ async function myPersonaDelete() {
   } catch (e) { msg.textContent = 'offline'; }
 }
 setTimeout(chatPersonas, 3000);
+// the talk engine: Gemini (internet) or the offline PC brain (local_ai/brain.py) - GET /brain
+let brainLast = null;
+function brainShow(b) {
+  if (!b) return;
+  brainLast = b;
+  const sel = document.getElementById('brainMode');
+  if (document.activeElement !== sel) sel.value = String(b.mode);
+  const here = b.pcHere ? `PC brain found (${b.pc})` : 'no PC brain on this network';
+  document.getElementById('brainInfo').textContent = `${here} - ${b.using === 'pc' ? 'last chat: PC brain' : 'last chat: Gemini'}`;
+}
+async function brainSet(m) {
+  try { brainShow(await (await fetchQuick(apiUrl('/brain?mode=' + m), {}, 4000)).json()); } catch (e) {}
+}
+async function brainPoll() {
+  try { brainShow(await (await fetchQuick(apiUrl('/brain'), {}, 4000)).json()); } catch (e) {}
+}
 async function chatPoll() {
   clearTimeout(chatTimer);
   if (!tabOn('talk')) { chatTimer = setTimeout(chatPoll, 3000); return; }  // (the Talk tab shows it: polled then only)
+  brainPoll();
   if (!robotHost() || !document.getElementById('chatPanel').open) return;
   try { chatShow(await (await fetchQuick(apiUrl('/gemini'), {}, 3000)).json()); } catch (e) { /* offline */ }
   const busy = chatLast && chatLast.state !== 'off';
